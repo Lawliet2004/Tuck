@@ -82,3 +82,7 @@ tests/deb.sh                              # containers only; see its header
 ```
 
 For a static binary, run `cargo build --release` in the `rust:alpine` image.
+
+## License
+
+[MIT](LICENSE)

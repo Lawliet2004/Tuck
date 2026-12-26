@@ -4,6 +4,8 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Install apps from a URL or file as a transaction, then delete the installer"
+license = "MIT"
+repository = "https://github.com/Lawliet2004/Tuck"
 publish = false
 
 [[bin]]
