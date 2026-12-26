@@ -1,0 +1,410 @@
+//! The transaction core.
+//!
+//! The journal says what is changing (old record, new record). Writing or
+//! deleting the registry record is the single commit point. Recovery compares
+//! the two: if the registry holds the journal's outcome, finish the job,
+//! otherwise undo it. Both are the same operation, `converge`, with the records
+//! swapped, and it is safe to repeat.
+use crate::registry::{self, Dirs, Record};
+use crate::util::{self, step};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+/// Identifies the exact installer file that was inspected.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl SourceFile {
+    pub fn new(path: PathBuf, m: &fs::Metadata) -> Self {
+        Self {
+            path,
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+        }
+    }
+    pub fn unchanged(&self) -> bool {
+        fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.is_file() && Self::new(self.path.clone(), &m) == *self)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Journal {
+    schema: u32,
+    txid: String,
+    id: String,
+    old: Option<Record>,
+    new: Option<Record>,
+    delete_source: Option<SourceFile>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SourceFate {
+    NotRequested,
+    Deleted,
+    Kept(String),
+}
+
+/// Install `tree` as `new`, replacing `old` if there is one.
+pub fn install(
+    dirs: &Dirs,
+    tree: &Path,
+    new: Record,
+    old: Option<Record>,
+    delete_source: Option<SourceFile>,
+) -> Result<SourceFate> {
+    new.validate()?;
+    let j = Journal {
+        schema: registry::SCHEMA,
+        txid: new.txid.clone(),
+        id: new.id.clone(),
+        old,
+        new: Some(new.clone()),
+        delete_source,
+    };
+    write_journal(dirs, &j)?;
+    let applied = apply(dirs, tree, &new, j.old.as_ref());
+    if let Err(e) = applied {
+        return Err(match settle(dirs, &j) {
+            Ok(_) => e.context("install failed and was rolled back"),
+            Err(r) => e.context(format!("install failed, and so did the rollback ({r:#}); tuck will retry it on the next run")),
+        });
+    }
+    // Committed. Problems from here on are cleanup problems, not failures.
+    match settle(dirs, &j) {
+        Ok(fate) => Ok(fate),
+        Err(e) => {
+            eprintln!(
+                "warning: installed, but cleanup is unfinished: {e:#}. The next tuck command will retry."
+            );
+            Ok(SourceFate::Kept("cleanup is unfinished".into()))
+        }
+    }
+}
+
+fn apply(dirs: &Dirs, tree: &Path, new: &Record, old: Option<&Record>) -> Result<()> {
+    let app = dirs.app(&new.id);
+    step()?;
+    fs::create_dir_all(&app).with_context(|| format!("cannot create {}", app.display()))?;
+    step()?;
+    fs::rename(tree, app.join(&new.release)).context("cannot move the app into place")?;
+    point_current(dirs, new, &new.txid)?;
+    for (cmd, rel) in &new.commands {
+        ensure_link(dirs, &new.id, cmd, rel, old, &new.txid)?;
+    }
+    verify(dirs, new)?;
+    // Data must be on disk before the record that vouches for it.
+    step()?;
+    for d in [&app, &dirs.bin] {
+        let f = fs::File::open(d).with_context(|| format!("cannot open {}", d.display()))?;
+        rustix::fs::syncfs(&f)
+            .map_err(std::io::Error::from)
+            .context("cannot flush to disk")?;
+    }
+    step()?;
+    util::write_atomic(&dirs.record(&new.id), &serde_json::to_vec_pretty(new)?)
+}
+
+pub fn remove(dirs: &Dirs, old: Record) -> Result<()> {
+    let j = Journal {
+        schema: registry::SCHEMA,
+        txid: new_txid(),
+        id: old.id.clone(),
+        old: Some(old),
+        new: None,
+        delete_source: None,
+    };
+    write_journal(dirs, &j)?;
+    let commit = || -> Result<()> {
+        step()?;
+        util::remove_file_if_present(&dirs.record(&j.id))?;
+        util::fsync_dir(&dirs.registry)
+    };
+    let committed = commit();
+    settle(dirs, &j).context("removal is unfinished; run any tuck command to retry")?;
+    committed
+}
+
+/// Finish or undo whatever an earlier run left behind. Requires the lock.
+pub fn recover(dirs: &Dirs) -> Result<()> {
+    let path = dirs.journal();
+    util::remove_file_if_present(&path.with_extension("tmp"))?;
+    match fs::read(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        Ok(text) => {
+            let j: Journal = serde_json::from_slice(&text)
+                .with_context(|| format!("{} is damaged; not changing anything", path.display()))?;
+            if j.schema != registry::SCHEMA {
+                bail!("{} was written by a different tuck version", path.display());
+            }
+            registry::validate_name(&j.id)?;
+            registry::validate_name(&j.txid)?;
+            for r in [&j.old, &j.new].into_iter().flatten() {
+                r.validate()?;
+                if r.id != j.id {
+                    bail!("{} is inconsistent; not changing anything", path.display());
+                }
+            }
+            let done = committed(dirs, &j)?;
+            settle(dirs, &j)
+                .with_context(|| format!("cannot recover the interrupted change to '{}'", j.id))?;
+            let what = if j.new.is_some() {
+                "install"
+            } else {
+                "removal"
+            };
+            let how = if done { "finished" } else { "rolled back" };
+            eprintln!("Recovered: an interrupted {what} of '{}' was {how}.", j.id);
+        }
+    }
+    // The lock is ours, so anything still in staging is an orphan.
+    for e in fs::read_dir(&dirs.staging).context("cannot read staging")? {
+        let p = e?.path();
+        if p.is_dir() && !p.is_symlink() {
+            remove_tree(&p)?;
+        } else {
+            util::remove_file_if_present(&p)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_journal(dirs: &Dirs, j: &Journal) -> Result<()> {
+    util::write_atomic(&dirs.journal(), &serde_json::to_vec_pretty(j)?)
+}
+
+fn committed(dirs: &Dirs, j: &Journal) -> Result<bool> {
+    let now = registry::load(dirs, &j.id)?;
+    Ok(match (&j.new, now) {
+        (Some(_), Some(r)) => r.txid == j.txid,
+        (None, None) => true,
+        _ => false,
+    })
+}
+
+/// Bring the disk in line with the registry, then drop the journal.
+fn settle(dirs: &Dirs, j: &Journal) -> Result<SourceFate> {
+    let done = committed(dirs, j)?;
+    let (keep, discard) = if done {
+        (&j.new, &j.old)
+    } else {
+        (&j.old, &j.new)
+    };
+    converge(dirs, j, keep.as_ref(), discard.as_ref())?;
+    let fate = match &j.delete_source {
+        Some(src) if done => delete_source(src),
+        _ => SourceFate::NotRequested,
+    };
+    util::remove_file_if_present(&dirs.record(&j.id).with_extension("tmp"))?;
+    step()?;
+    util::remove_file_if_present(&dirs.journal())?;
+    util::fsync_dir(&dirs.state)?;
+    Ok(fate)
+}
+
+fn converge(
+    dirs: &Dirs,
+    j: &Journal,
+    keep: Option<&Record>,
+    discard: Option<&Record>,
+) -> Result<()> {
+    let app = dirs.app(&j.id);
+    for tmp in [temp_link(&dirs.bin, &j.txid), temp_link(&app, &j.txid)] {
+        util::remove_file_if_present(&tmp)?;
+    }
+    if let Some(k) = keep {
+        point_current(dirs, k, &j.txid)?;
+        for (cmd, rel) in &k.commands {
+            // Someone may have replaced a command since; theirs wins.
+            if let Err(e) = ensure_link(dirs, &k.id, cmd, rel, discard, &j.txid) {
+                eprintln!("warning: {e:#}");
+            }
+        }
+    }
+    let Some(d) = discard else { return Ok(()) };
+    for (cmd, rel) in &d.commands {
+        if keep.is_some_and(|k| k.commands.contains_key(cmd)) {
+            continue;
+        }
+        let link = dirs.bin.join(cmd);
+        if read_link(&link)?.is_some_and(|t| t == dirs.link_target(&d.id, rel)) {
+            step()?;
+            util::remove_file_if_present(&link)?;
+        }
+    }
+    if keep.is_none_or(|k| k.release != d.release) {
+        step()?;
+        remove_tree(&app.join(&d.release))?;
+    }
+    if keep.is_none() {
+        step()?;
+        if read_link(&app.join("current"))?.is_some() {
+            util::remove_file_if_present(&app.join("current"))?;
+        }
+        step()?;
+        match fs::remove_dir(&app) {
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
+                eprintln!(
+                    "note: left {} in place; it holds files tuck did not create",
+                    app.display()
+                );
+            }
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(e).context("cannot remove the app folder");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn delete_source(src: &SourceFile) -> SourceFate {
+    match fs::symlink_metadata(&src.path) {
+        // An earlier, interrupted run already got this far.
+        Err(e) if e.kind() == ErrorKind::NotFound => return SourceFate::Deleted,
+        _ if !src.unchanged() => {
+            return SourceFate::Kept("it changed since it was checked".into());
+        }
+        _ => {}
+    }
+    let del = || -> Result<()> {
+        step()?;
+        fs::remove_file(&src.path)?;
+        Ok(())
+    };
+    match del() {
+        Ok(()) => SourceFate::Deleted,
+        Err(e) => SourceFate::Kept(format!("{e:#}")),
+    }
+}
+
+fn temp_link(dir: &Path, txid: &str) -> PathBuf {
+    dir.join(format!(".tuck-{txid}.tmp"))
+}
+
+/// The target if `p` is a symlink; `None` if it is absent or something else.
+fn read_link(p: &Path) -> Result<Option<PathBuf>> {
+    match fs::read_link(p) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", p.display())),
+    }
+}
+
+fn swap_link(dir: &Path, name: &str, target: &Path, txid: &str) -> Result<()> {
+    let tmp = temp_link(dir, txid);
+    step()?;
+    symlink(target, &tmp).with_context(|| format!("cannot create a link in {}", dir.display()))?;
+    step()?;
+    fs::rename(&tmp, dir.join(name)).with_context(|| format!("cannot update {name}"))
+}
+
+fn point_current(dirs: &Dirs, r: &Record, txid: &str) -> Result<()> {
+    let app = dirs.app(&r.id);
+    if read_link(&app.join("current"))?.is_some_and(|t| t == Path::new(&r.release)) {
+        return Ok(());
+    }
+    swap_link(&app, "current", Path::new(&r.release), txid)
+}
+
+fn ensure_link(
+    dirs: &Dirs,
+    id: &str,
+    cmd: &str,
+    rel: &str,
+    other: Option<&Record>,
+    txid: &str,
+) -> Result<()> {
+    let link = dirs.bin.join(cmd);
+    let want = dirs.link_target(id, rel);
+    match read_link(&link)? {
+        Some(t) if t == want => return Ok(()),
+        // Ours, from the other version of this app: swap it atomically.
+        Some(t)
+            if other
+                .and_then(|o| o.commands.get(cmd))
+                .is_some_and(|r| t == dirs.link_target(id, r)) =>
+        {
+            return swap_link(&dirs.bin, cmd, &want, txid);
+        }
+        _ => {}
+    }
+    step()?;
+    // Fails if anything exists, so a file tuck doesn't own is never replaced.
+    symlink(&want, &link).with_context(|| {
+        format!(
+            "{} is not managed by tuck, or cannot be created",
+            link.display()
+        )
+    })
+}
+
+/// Would installing `cmd` overwrite something tuck doesn't own?
+pub fn link_conflict(dirs: &Dirs, id: &str, cmd: &str, old: Option<&Record>) -> Result<bool> {
+    let link = dirs.bin.join(cmd);
+    if fs::symlink_metadata(&link).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return Ok(false);
+    }
+    let owned = old
+        .and_then(|o| o.commands.get(cmd))
+        .map(|rel| dirs.link_target(id, rel));
+    Ok(owned.is_none() || read_link(&link)? != owned)
+}
+
+fn verify(dirs: &Dirs, r: &Record) -> Result<()> {
+    let root = dirs.app(&r.id).join(&r.release);
+    let root = fs::canonicalize(&root).context("installed files are missing")?;
+    for cmd in r.commands.keys() {
+        let link = dirs.bin.join(cmd);
+        let real =
+            fs::canonicalize(&link).with_context(|| format!("command '{cmd}' does not resolve"))?;
+        let mode = fs::metadata(&real)?.permissions().mode();
+        if !real.starts_with(&root) || mode & 0o100 == 0 {
+            bail!("command '{cmd}' does not lead to an executable in the app");
+        }
+    }
+    Ok(())
+}
+
+/// Delete a tree tuck owns, even if the app made some folders read-only.
+pub fn remove_tree(p: &Path) -> Result<()> {
+    fn unlock(p: &Path) {
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+        for e in fs::read_dir(p).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                unlock(&e.path());
+            }
+        }
+    }
+    let gone = |r: std::io::Result<()>| match r {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        r => r,
+    };
+    if gone(fs::remove_dir_all(p)).is_err() {
+        unlock(p);
+        gone(fs::remove_dir_all(p)).with_context(|| format!("cannot remove {}", p.display()))?;
+    }
+    Ok(())
+}
+
+pub fn new_txid() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{:x}-{:x}", t.as_nanos(), std::process::id())
+}
