@@ -23,6 +23,8 @@ pub struct Elf {
     pub executable: bool,
     /// The file ends before the data its headers describe.
     pub truncated: bool,
+    /// Where the ELF part stops. An AppImage keeps its filesystem after it.
+    pub end: u64,
     pub interp: Option<String>,
     needed: Vec<String>,
     rpath: Vec<String>,
@@ -82,7 +84,8 @@ pub fn parse(f: &File) -> Result<Elf> {
     if phnum > 0 && phentsize < 56 {
         bail!("damaged ELF header");
     }
-    e.truncated = shoff.saturating_add(shentsize * shnum) > r.1;
+    e.end = shoff.saturating_add(shentsize * shnum);
+    e.truncated = e.end > r.1;
     let ph = match r.bytes(phoff, phentsize * phnum) {
         Ok(p) => p,
         Err(_) => {
@@ -368,6 +371,18 @@ pub fn missing_for_bundled(root: &Path, files: &[PathBuf]) -> BTreeSet<String> {
         }
     }
     missing
+}
+
+pub fn has_lib(name: &str) -> bool {
+    find_lib(name, &[], &ld_cache()).is_some()
+}
+
+/// The libraries a program links directly; empty if it isn't a program.
+pub fn needed(path: &Path) -> Vec<String> {
+    File::open(path)
+        .ok()
+        .and_then(|f| parse(&f).ok())
+        .map_or(vec![], |e| e.needed)
 }
 
 fn expand(p: &str, origin: &Path) -> PathBuf {

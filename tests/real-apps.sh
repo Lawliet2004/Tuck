@@ -18,9 +18,11 @@ one() {
     verdict=FAIL detail=
     if "$tuck" -y "./$file" >log 2>&1; then
         if [ -e "$file" ]; then detail="installer not deleted"
-        elif out=$("$bin" "$arg" 2>&1); then
+        # Into a file: a mounted AppImage's helper can outlive it and hold a pipe open.
+        elif timeout 40 "$bin" "$arg" >out 2>&1 </dev/null; then
+            out=$(cat out)
             verdict=ok detail=$(echo "$out" | grep . | head -n 1)
-        elif lib=$(echo "$out" | sed -n 's/^\(.*: \)\{0,1\}\([^ :]*\.so[^ :]*\): cannot open shared object.*/\2/p' | head -n 1)
+        elif out=$(cat out); lib=$(echo "$out" | sed -n 's/^\(.*: \)\{0,1\}\([^ :]*\.so[^ :]*\): cannot open shared object.*/\2/p' | head -n 1)
             [ -n "$lib" ] && grep "Warning.*libraries that aren't installed" log | grep -qF "$lib"
         then verdict=ok detail="does not run, and tuck warned why: $lib"
         else detail="installed, but does not run: $(echo "$out" | head -n 1)"
@@ -32,12 +34,22 @@ one() {
         if "$bin" "$arg" >/dev/null 2>&1; then detail="wrongly refused:$why"
         else verdict=ok detail="correctly refused:$why"
         fi
+    elif grep -q "this AppImage can't run here" log; then verdict=ok detail="refused: $(cut -d: -f3- log | head -n 1)"
     else detail=$(head -n 1 log)
+    fi
+    entry=$(ls "$HOME"/.local/share/applications/*.desktop 2>/dev/null)
+    if [ -n "$entry" ]; then
+        icon=$(sed -n 's/^Icon=//p' "$entry" | head -n 1)
+        case $icon in /*) [ -s "$icon" ] && icon=yes || { icon=missing verdict=FAIL; } ;; *) icon=generic ;; esac
+        detail="[menu, icon: $icon] $detail"
+        if command -v desktop-file-validate >/dev/null && ! desktop-file-validate "$entry" >val 2>&1 && grep -q "error:" val; then
+            verdict=FAIL detail="$(grep -m1 error: val)"
+        fi
     fi
     id=$("$tuck" list --json | sed -n 's/^    "id": "\(.*\)",$/\1/p')
     if [ -n "$id" ]; then
         "$tuck" rm -y "$id" >/dev/null 2>&1 || { verdict=FAIL detail="$detail; removal failed"; }
-        left=$(find "$HOME/.local/bin" "$HOME/.local/share/tuck/apps" "$HOME/.local/share/tuck/staging" -mindepth 1 | head -n 3)
+        left=$(find "$HOME/.local/bin" "$HOME/.local/share/tuck/apps" "$HOME/.local/share/tuck/staging" "$HOME/.local/share/applications" -mindepth 1 ! -name mimeinfo.cache 2>/dev/null | head -n 3)
         [ -z "$left" ] || { verdict=FAIL detail="$detail; left behind: $left"; }
     fi
     printf '%-4s %-11s %s\n' "$verdict" "$cmd" "$(echo "$detail" | cut -c1-110)" >"$work/$cmd.result"

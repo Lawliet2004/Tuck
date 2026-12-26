@@ -75,11 +75,13 @@ impl Home {
             ".local/share/tuck/staging",
             ".local/state/tuck",
             ".local/bin",
+            ".local/share/applications",
         ] {
             go(&self.p(d), &mut v);
         }
         let home = self.0.path().display().to_string();
         let mut v: Vec<String> = v.iter().map(|s| s.replacen(&home, "", 1)).collect();
+        v.retain(|s| !s.ends_with("/mimeinfo.cache"));
         v.retain(|s| !s.ends_with("/lock") && !s.ends_with("/registry"));
         v
     }
@@ -350,6 +352,282 @@ fn bundled_parts_with_missing_needs_are_a_warning() {
     }
 }
 
+// ---------- AppImages, menu entries, curl, doctor ----------
+
+const ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Demo App\nExec=AppRun %U\nIcon=demo\nCategories=Utility;\nX-AppImage-Version=9.1\n";
+
+/// A real SquashFS behind a real ELF that is marked as an AppImage.
+fn appimage(h: &Home, extra: &[(&str, &str)]) -> Vec<u8> {
+    let dir = h.p("AppDir");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("usr/share")).unwrap();
+    fs::write(
+        dir.join("AppRun"),
+        "#!/bin/sh\n. \"$(readlink -f \"$(dirname \"$0\")\")/usr/share/say\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("AppRun"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(dir.join("usr/share/say"), "echo running").unwrap();
+    fs::write(dir.join("demo.desktop"), ENTRY).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend([0, 0, 0, 64, 0, 0, 0, 64]);
+    fs::write(dir.join("usr/share/demo.png"), &png).unwrap();
+    symlink("usr/share/demo.png", dir.join("demo.png")).unwrap();
+    for (link, target) in extra {
+        symlink(target, dir.join(link)).unwrap();
+    }
+    let sq = h.p("fs.sqsh");
+    let _ = fs::remove_file(&sq);
+    let o = Command::new("mksquashfs")
+        .arg(&dir)
+        .arg(&sq)
+        .args(["-quiet", "-no-progress", "-processors", "1"])
+        .output();
+    assert!(o.expect("these tests need squashfs-tools").status.success());
+    let mut elf = fs::read("/bin/ls").unwrap();
+    elf[8..11].copy_from_slice(b"AI\x02");
+    elf.extend(fs::read(&sq).unwrap());
+    elf
+}
+
+#[test]
+fn appimage_gets_a_command_an_icon_and_a_menu_entry() {
+    let h = Home::new();
+    let img = appimage(&h, &[("bad-link", "/etc/passwd")]);
+    for unpack in [false, true] {
+        let src = h.write("Demo_App-x86_64.AppImage", &img);
+        let mut args = vec!["-y", "--name", "demo", "./Demo_App-x86_64.AppImage"];
+        if unpack {
+            args.push("--unpack");
+        }
+        h.ok(&args);
+        assert!(!src.exists());
+        let entry = fs::read_to_string(h.p(MENU)).unwrap();
+        assert!(
+            entry.contains("Name=Demo App") && entry.contains("\" %U\n"),
+            "{entry}"
+        );
+        let icon = entry.lines().find_map(|l| l.strip_prefix("Icon=")).unwrap();
+        assert!(fs::read(icon).unwrap().starts_with(b"\x89PNG"));
+        if let Ok(o) = Command::new("desktop-file-validate")
+            .arg(h.p(MENU))
+            .output()
+        {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        }
+        let info = h.ok(&["info", "demo", "--json"]);
+        assert!(
+            info.contains("\"version\": \"9.1\"") && info.contains("\"schema\": 3"),
+            "{info}"
+        );
+        if unpack {
+            assert_eq!(h.exec("demo").as_deref(), Some("running"));
+            let release = fs::canonicalize(h.p(".local/share/tuck/apps/demo/current")).unwrap();
+            assert!(release.join("AppRun").exists());
+            assert!(fs::symlink_metadata(release.join("bad-link")).is_err());
+        }
+    }
+    h.ok(&["rm", "-y", "demo"]);
+    assert_eq!(h.leftovers(), Vec::<String>::new());
+    h.write("Demo.AppImage", &img);
+    h.ok(&["-y", "--no-menu", "Demo.AppImage"]);
+    assert!(!h.p(MENU).exists());
+    assert!(h.ok(&["info", "demo", "--json"]).contains("\"schema\": 1"));
+}
+
+/// Install images with random damage, half of it in the header.
+fn damage(good: &[u8], elf: usize, part: u64) {
+    let h = Home::new();
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64 + part;
+    let mut rnd = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for i in 0..40 {
+        let mut b = good.to_vec();
+        let span = if i % 2 == 0 { 96 } else { good.len() - elf };
+        for _ in 0..4 {
+            b[elf + rnd(span)] = rnd(256) as u8;
+        }
+        h.write("demo.AppImage", &b);
+        let o = h.run(&["--dry-run", "--unpack", "demo.AppImage"]);
+        assert!(
+            matches!(o.status.code(), Some(0 | 1)),
+            "case {i}: {:?} {}",
+            o.status,
+            err(&o)
+        );
+        assert!(!err(&o).contains("panicked"), "case {i}: {}", err(&o));
+    }
+    assert_eq!(h.leftovers(), Vec::<String>::new());
+}
+
+#[test]
+fn damaged_appimages_never_install_or_crash() {
+    let h = Home::new();
+    let good = appimage(&h, &[]);
+    let elf = fs::metadata("/bin/ls").unwrap().len() as usize;
+    for cut in [elf / 2, elf, elf + 40, elf + 200, good.len() - 4096] {
+        let src = h.write("demo.AppImage", &good[..cut]);
+        let o = h.run(&["-y", "demo.AppImage"]);
+        assert_eq!(o.status.code(), Some(1), "cut at {cut}: {}", err(&o));
+        assert!(src.exists());
+    }
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let good = &good;
+            s.spawn(move || damage(good, elf, part));
+        }
+    });
+    assert_eq!(h.leftovers(), Vec::<String>::new());
+}
+
+#[test]
+fn menu_entries_for_archives() {
+    let h = Home::new();
+    let mine = "[Desktop Entry]\nType=Application\nName=Nice Name\nExec=/opt/demo/demo --x %f\n";
+    let other = "[Desktop Entry]\nType=Application\nName=Other\nExec=helper\n";
+    h.write(
+        "demo.tar",
+        &tar(&[
+            E::Exe("d/demo", "hi"),
+            E::File("d/demo.desktop", mine),
+            E::File("d/a.desktop", other),
+        ]),
+    );
+    h.ok(&["-y", "demo.tar"]);
+    let e = fs::read_to_string(h.p(MENU)).unwrap();
+    assert!(
+        e.contains("Name=Nice Name") && e.contains("current/demo\" --x %f"),
+        "{e}"
+    );
+    h.ok(&["rm", "-y", "demo"]);
+    // Plain command-line tools stay out of the menu, unless asked.
+    h.write("demo.tar", &app("cli"));
+    h.ok(&["-y", "--keep", "demo.tar"]);
+    assert!(!h.p(MENU).exists());
+    h.ok(&["-y", "--menu", "demo.tar"]);
+    assert!(
+        fs::read_to_string(h.p(MENU))
+            .unwrap()
+            .contains("Name=Demo\n")
+    );
+    h.ok(&["rm", "-y", "demo"]);
+    // An archive can't use the entry's name to write somewhere else.
+    let victim = h.write("victim", b"safe");
+    h.write(
+        "demo.tar",
+        &tar(&[
+            E::Exe("d/demo", "hi"),
+            E::File("d/x", ""),
+            E::Sym("d/.tuck.desktop", "x"),
+        ]),
+    );
+    h.ok(&["-y", "--menu", "demo.tar"]);
+    assert_eq!(fs::read(victim).unwrap(), b"safe");
+    assert!(
+        !fs::symlink_metadata(h.p(".local/share/tuck/apps/demo/current/.tuck.desktop"))
+            .unwrap()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn curl_wrapper_passes_options_and_notices_failure() {
+    let h = Home::new();
+    let (base, log) = serve(|_, r| {
+        if !r.to_lowercase().contains("authorization: bearer s3cret") {
+            reply("401 Unauthorized", "Content-Length: 2\r\n", b"no")
+        } else if r.starts_with("GET /go") {
+            reply(
+                "302 Found",
+                "Location: /file?token=s3cret\r\nContent-Length: 0\r\n",
+                b"",
+            )
+        } else {
+            full(
+                "Content-Disposition: attachment; filename=demo-4.2.tgz\r\n",
+                &app("curled"),
+            )
+        }
+    });
+    let url = format!("{base}/go");
+    h.fails(&["curl", "-y", "-sS", &url], "curl failed");
+    assert_eq!(h.leftovers(), Vec::<String>::new());
+    h.ok(&[
+        "curl",
+        "-y",
+        "-sS",
+        "-H",
+        "Authorization: Bearer s3cret",
+        &url,
+    ]);
+    assert_eq!(h.exec("demo").as_deref(), Some("curled"));
+    let info = h.ok(&["info", "demo"]);
+    assert!(
+        info.contains("4.2") && info.contains("/go") && !info.contains("s3cret"),
+        "{info}"
+    );
+    assert_eq!(log.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn doctor_repairs_links_and_reports_the_rest() {
+    let h = Home::new();
+    h.write("demo.tar", &new_app());
+    h.ok(&install_args(true, "demo.tar"));
+    assert!(h.ok(&["doctor"]).contains("no problems left"));
+    fs::remove_file(h.p(".local/bin/added")).unwrap();
+    fs::remove_file(h.p(MENU)).unwrap();
+    fs::remove_file(h.p(".local/share/tuck/apps/demo/current")).unwrap();
+    let stray = h.p(".local/bin/stray");
+    symlink(h.p(".local/share/tuck/apps/ghost/current/x"), &stray).unwrap();
+    symlink("/nowhere", h.p(".local/bin/mine")).unwrap();
+    let said = h.ok(&["doctor"]);
+    assert_eq!(said.matches("Fixed").count(), 4, "{said}");
+    assert_eq!(state(&h), expect(&NEW, "new"));
+    assert!(fs::symlink_metadata(stray).is_err());
+    assert!(
+        fs::symlink_metadata(h.p(".local/bin/mine")).is_ok(),
+        "not tuck's to touch"
+    );
+    // Things it must not guess about.
+    fs::remove_file(h.p(".local/bin/demo")).unwrap();
+    h.write(".local/bin/demo", b"mine");
+    fs::create_dir(h.p(".local/share/tuck/apps/unknown")).unwrap();
+    let o = h.run(&["doctor"]);
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        said.contains("not managed by tuck") && said.contains("belongs to no installed app"),
+        "{said}"
+    );
+    assert_eq!(fs::read(h.p(".local/bin/demo")).unwrap(), b"mine");
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_blocked_browser_sandbox_is_explained() {
+    let h = Home::new();
+    h.write(
+        "demo.tar",
+        &tar(&[E::Exe("d/demo", "hi"), E::Exe("d/chrome-sandbox", "x")]),
+    );
+    let run = |args: &[&str]| {
+        h.cmd(args)
+            .env("TUCK_TEST_SANDBOX_BLOCKED", "1")
+            .output()
+            .unwrap()
+    };
+    assert!(err(&run(&["-y", "demo.tar"])).contains("blocks the browser sandbox"));
+    assert!(h.p(MENU).exists(), "an Electron app is graphical");
+    let o = run(&["doctor"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(h.ok(&["doctor"]).contains("no problems left"));
+}
+
 // ---------- hostile and broken input ----------
 
 #[test]
@@ -467,7 +745,7 @@ fn damaged_archives_never_install() {
             b"!<arch>\ndebian-binary   1 0 0 100644 4 `\n2.0\n",
             "damaged",
         ),
-        (b"\x7fELF\x02\x01\x01\0AI\x02\0\0\0\0\0", "AppImage"),
+        (b"\x7fELF\x02\x01\x01\0AI\x02\0\0\0\0\0", "not an ELF"),
         (b"#!/bin/sh\nrm -rf /\n", "script"),
     ] {
         h.write("thing", data);
@@ -720,7 +998,8 @@ fn parallel_installs_do_not_corrupt_state() {
 
 // ---------- crash safety ----------
 
-/// Old: commands `demo`, `moved`, `gone`. New: `demo`, `moved` (new path), `added`.
+/// Old: commands `demo`, `moved`, `gone`. New: `demo`, `moved` (new path),
+/// `added`, and a menu entry.
 fn old_app() -> Vec<u8> {
     tar(&[
         E::Exe("d/bin/demo", "old"),
@@ -728,35 +1007,35 @@ fn old_app() -> Vec<u8> {
         E::Exe("d/bin/gone", "old"),
     ])
 }
-const NEW_ARGS: [&str; 10] = [
-    "install",
-    "-y",
-    "--bin",
-    "demo",
-    "--bin",
-    "sub/moved",
-    "--bin",
-    "added",
-    "--name",
-    "demo",
-];
+const NEW_BINS: [&str; 6] = ["--bin", "demo", "--bin", "sub/moved", "--bin", "added"];
 fn new_app() -> Vec<u8> {
     tar(&[
         E::Exe("d/demo", "new"),
         E::Exe("d/sub/moved", "new"),
         E::Exe("d/added", "new"),
+        E::File(
+            "d/demo.desktop",
+            "[Desktop Entry]\nType=Application\nName=new\nExec=demo\n",
+        ),
     ])
 }
+const OLD: [&str; 3] = ["demo", "moved", "gone"];
+const NEW: [&str; 4] = ["demo", "moved", "added", "menu"];
+const MENU: &str = ".local/share/applications/tuck-demo.desktop";
 
 type State = BTreeMap<String, Option<String>>;
 fn state(h: &Home) -> State {
-    ["demo", "moved", "gone", "added"]
+    let mut s: State = ["demo", "moved", "gone", "added"]
         .iter()
         .map(|c| (c.to_string(), h.exec(c)))
-        .collect()
+        .collect();
+    let entry = fs::read_to_string(h.p(MENU)).ok();
+    let name = entry.and_then(|e| Some(e.split("Name=").nth(1)?.lines().next()?.to_string()));
+    s.insert("menu".into(), name);
+    s
 }
 fn expect(on: &[&str], says: &str) -> State {
-    ["demo", "moved", "gone", "added"]
+    ["demo", "moved", "gone", "added", "menu"]
         .iter()
         .map(|c| (c.to_string(), on.contains(c).then(|| says.to_string())))
         .collect()
@@ -765,50 +1044,72 @@ fn expect(on: &[&str], says: &str) -> State {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Op {
     Fresh,
+    /// Old to new: gains a menu entry.
     Upgrade,
+    /// New to old: loses it.
+    Back,
     Remove,
+}
+impl Op {
+    fn before(self) -> State {
+        match self {
+            Op::Fresh => expect(&[], ""),
+            Op::Upgrade => expect(&OLD, "old"),
+            Op::Back | Op::Remove => expect(&NEW, "new"),
+        }
+    }
+    fn after(self) -> State {
+        match self {
+            Op::Fresh | Op::Upgrade => expect(&NEW, "new"),
+            Op::Back => expect(&OLD, "old"),
+            Op::Remove => expect(&[], ""),
+        }
+    }
+}
+
+fn install_args(new: bool, file: &str) -> Vec<&str> {
+    let mut a = vec!["install", "-y", "--name", "demo"];
+    if new {
+        a.extend(NEW_BINS);
+    }
+    a.push(file);
+    a
 }
 
 fn prepare(op: Op) -> Home {
     let h = Home::new();
     if op != Op::Fresh {
-        h.write("old.tar", &old_app());
-        h.ok(&["-y", "--name", "demo", "old.tar"]);
+        let new = op != Op::Upgrade;
+        h.write("first.tar", &if new { new_app() } else { old_app() });
+        h.ok(&install_args(new, "first.tar"));
     }
-    h.write("new.tar", &new_app());
+    h.write(
+        "next.tar",
+        &if op == Op::Back { old_app() } else { new_app() },
+    );
+    assert_eq!(state(&h), op.before());
     h
 }
 
 fn start(h: &Home, op: Op, var: &str, n: u32) -> Output {
-    let mut args = NEW_ARGS.to_vec();
-    args.push("new.tar");
-    if op == Op::Remove {
-        args = vec!["rm", "-y", "demo"];
-    }
+    let args = match op {
+        Op::Remove => vec!["rm", "-y", "demo"],
+        _ => install_args(op != Op::Back, "next.tar"),
+    };
     h.cmd(&args).env(var, n.to_string()).output().unwrap()
 }
 
 /// The heart of the promise: exactly the old state or exactly the new one, and
 /// the installer is gone only if the app is there.
 fn check(h: &Home, op: Op, at: &str) -> bool {
-    let before = if op == Op::Fresh {
-        expect(&[], "")
-    } else {
-        expect(&["demo", "moved", "gone"], "old")
-    };
-    let after = if op == Op::Remove {
-        expect(&[], "")
-    } else {
-        expect(&["demo", "moved", "added"], "new")
-    };
     let now = state(h);
     assert!(
-        now == before || now == after,
+        now == op.before() || now == op.after(),
         "{op:?} {at}: mixed state {now:?}"
     );
-    let changed = now == after;
+    let changed = now == op.after();
     if op != Op::Remove {
-        assert_eq!(h.p("new.tar").exists(), !changed, "{op:?} {at}: installer");
+        assert_eq!(h.p("next.tar").exists(), !changed, "{op:?} {at}: installer");
     }
     let empty = now.values().all(Option::is_none);
     let left = h.leftovers();
@@ -860,7 +1161,7 @@ fn kill_everywhere(op: Op) {
             undone += 1
         }
         // And the tool still works afterwards.
-        if op != Op::Remove && h.p("new.tar").exists() {
+        if op != Op::Remove && h.p("next.tar").exists() {
             assert!(start(&h, op, "UNUSED", 0).status.success());
             assert!(check(&h, op, "retry"));
         }
@@ -879,8 +1180,8 @@ fn fail_everywhere(op: Op) {
         let o = start(&h, op, "TUCK_FAIL_AT", n);
         let clean = o.status.success() && !err(&o).contains("injected");
         h.run(&SWEEP);
-        if h.p("new.tar").exists() && err(&o).contains("kept") {
-            fs::remove_file(h.p("new.tar")).unwrap(); // told the user, by design
+        if h.p("next.tar").exists() && err(&o).contains("kept") {
+            fs::remove_file(h.p("next.tar")).unwrap(); // told the user, by design
         }
         let changed = check(&h, op, &format!("failed at {n}"));
         if op != Op::Remove {
@@ -908,6 +1209,8 @@ macro_rules! crash_tests {
 crash_tests! {
     kill_fresh_install: kill_everywhere(Op::Fresh);
     kill_upgrade: kill_everywhere(Op::Upgrade);
+    kill_upgrade_dropping_menu: kill_everywhere(Op::Back);
+    fail_upgrade_dropping_menu: fail_everywhere(Op::Back);
     kill_remove: kill_everywhere(Op::Remove);
     fail_fresh_install: fail_everywhere(Op::Fresh);
     fail_upgrade: fail_everywhere(Op::Upgrade);

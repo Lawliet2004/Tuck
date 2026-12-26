@@ -273,6 +273,51 @@ fn disposition_name(v: &str) -> Option<String> {
     plain.filter(|n| !n.is_empty())
 }
 
+/// Run the user's curl command, saving its output to `out`. Unlike a pipe, this
+/// sees whether curl succeeded. Returns a file name and the URL.
+pub fn curl(args: &[String], out: &Path) -> Result<(String, String)> {
+    let headers = out.with_extension("headers");
+    let mut c = std::process::Command::new("curl");
+    c.args(["--fail", "--location", "--output"]).arg(out);
+    if !args
+        .iter()
+        .any(|a| a.to_ascii_lowercase().starts_with("http://"))
+    {
+        c.args(["--proto-redir", "=https"]);
+    }
+    // The user's options come next; ours that must win come last.
+    let run = c
+        .args(args)
+        .arg("--dump-header")
+        .arg(&headers)
+        .args(["--write-out", "%{url_effective}"])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("cannot run curl")?;
+    util::check_interrupt()?;
+    if !run.status.success() {
+        bail!("curl failed, so nothing was installed");
+    }
+    if !out.exists() {
+        bail!("curl saved nothing; leave out options that choose the output file");
+    }
+    let url = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    let headers = std::fs::read(&headers).unwrap_or_default();
+    let name = String::from_utf8_lossy(&headers)
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-disposition"))
+        .filter_map(|(_, v)| disposition_name(v))
+        .next_back();
+    let name = name.unwrap_or_else(|| url_name(&url));
+    // Remember the address the user knows, not where it redirected to.
+    let typed = args
+        .iter()
+        .rev()
+        .find(|a| a.starts_with("https://") || a.starts_with("http://"));
+    Ok((name, typed.cloned().unwrap_or(url)))
+}
+
 pub fn from_stdin(out: &mut File) -> Result<()> {
     let stdin = io::stdin();
     if rustix::termios::isatty(&stdin) {

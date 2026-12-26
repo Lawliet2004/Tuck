@@ -11,8 +11,19 @@ pub fn guess(file: &str) -> (Option<String>, Option<String>) {
     let mut s = file.to_ascii_lowercase();
     loop {
         let known = [
-            ".tar", ".tgz", ".txz", ".tbz2", ".tbz", ".tzst", ".gz", ".xz", ".zst", ".bz2", ".zip",
+            ".tar",
+            ".tgz",
+            ".txz",
+            ".tbz2",
+            ".tbz",
+            ".tzst",
+            ".gz",
+            ".xz",
+            ".zst",
+            ".bz2",
+            ".zip",
             ".bin",
+            ".appimage",
         ];
         match known.iter().find_map(|e| s.strip_suffix(e)) {
             Some(rest) => s = rest.to_string(),
@@ -140,7 +151,7 @@ fn candidates(root: &Path, app: Option<&str>) -> Result<(Vec<Candidate>, Option<
             Program::No => continue,
             Program::AppImage => {
                 problem.get_or_insert(
-                    "it contains an AppImage; tuck doesn't support those yet".into(),
+                    "it contains an AppImage; unpack the archive and run tuck on that file".into(),
                 );
                 continue;
             }
@@ -214,6 +225,14 @@ fn candidates(root: &Path, app: Option<&str>) -> Result<(Vec<Candidate>, Option<
             cmd,
             score,
         });
+    }
+    if files
+        .iter()
+        .any(|(r, _)| r.extension().is_some_and(|e| e == "deb"))
+    {
+        problem.get_or_insert(
+            "it contains a .deb; unpack the archive and run tuck on that file".into(),
+        );
     }
     out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.rel.cmp(&b.rel)));
     Ok((out, problem))

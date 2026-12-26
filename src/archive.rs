@@ -2,6 +2,7 @@
 use crate::elf;
 use crate::util::{self, Guarded, clean, human};
 use anyhow::{Context, Result, anyhow, bail};
+use backhand::{FilesystemReader, InnerNode};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -31,6 +32,7 @@ pub enum Format {
     Tar(Comp),
     Zip,
     Deb,
+    AppImage,
 }
 
 impl Format {
@@ -40,6 +42,7 @@ impl Format {
             Self::Tar(_) => "tar archive",
             Self::Zip => "zip archive",
             Self::Deb => "Debian package",
+            Self::AppImage => "AppImage",
         }
     }
 }
@@ -58,10 +61,8 @@ pub fn detect(f: &mut File) -> Result<Format> {
         bail!("the file is empty");
     }
     let comp = match &head[..] {
-        h if h.starts_with(b"\x7fELF") => {
-            check_elf_head(h)?;
-            return Ok(Format::Elf);
-        }
+        h if is_appimage(h) => return Ok(Format::AppImage),
+        h if h.starts_with(b"\x7fELF") => return Ok(Format::Elf),
         h if h.starts_with(b"PK\x03\x04") => return Ok(Format::Zip),
         h if h.starts_with(b"!<arch>\n") && h.get(8..21) == Some(b"debian-binary") => {
             return Ok(Format::Deb);
@@ -94,7 +95,7 @@ pub fn is_appimage(head: &[u8]) -> bool {
 
 fn check_elf_head(h: &[u8]) -> Result<()> {
     if is_appimage(h) {
-        bail!("this is an AppImage; tuck doesn't support those yet");
+        bail!("this is a compressed AppImage; decompress it first");
     }
     Ok(())
 }
@@ -206,12 +207,60 @@ pub fn unpack(f: &mut File, format: Format, dest: &Path, single: &str) -> Result
         }
         Format::Tar(c) => x.tar(Guarded::new(decoder(c, f.try_clone()?)?, limit))?,
         Format::Zip => x.zip(f, limit)?,
-        Format::Deb => bail!("a .deb is installed by apt, not unpacked"),
+        Format::Deb | Format::AppImage => bail!("this kind of file isn't unpacked here"),
     }
     x.finish()?;
     let root = strip_root(dest)?;
     check_links(&root)?;
     Ok(root)
+}
+
+/// Unpack an AppImage's filesystem into the empty folder `dest`.
+pub fn unpack_squashfs(fs: &FilesystemReader<'_>, packed: u64, dest: &Path) -> Result<()> {
+    let limit = size_limit(dest, packed)?;
+    let mut x = Extractor {
+        dest,
+        links: BTreeMap::new(),
+        hard: Vec::new(),
+        count: 0,
+    };
+    let mut left = limit;
+    for n in fs.files() {
+        x.tick()?;
+        let rel = safe_path(
+            n.fullpath
+                .strip_prefix("/")
+                .unwrap_or(&n.fullpath)
+                .as_os_str()
+                .as_bytes(),
+        )?;
+        match &n.inner {
+            InnerNode::Dir(_) => x.dir(&rel)?,
+            InnerNode::Symlink(l) => x.link(rel, l.link.as_os_str().as_bytes())?,
+            InnerNode::File(f) => {
+                let mut r = Guarded::new(fs.file(f).reader(), left);
+                x.file(&rel, &mut r, n.header.permissions & 0o111 != 0)?;
+                left = left.saturating_sub(f.file_len() as u64);
+            }
+            _ => bail!(
+                "the AppImage contains a device or other special file: {}",
+                show(&rel)
+            ),
+        }
+    }
+    x.finish()?;
+    // Packaging tools often leave links to the build machine's files. They
+    // mean nothing here, so drop them rather than refuse the app.
+    for (rel, t) in walk(dest)? {
+        if t.is_symlink() && !stays_inside(dest, &rel) {
+            util::remove_file_if_present(&dest.join(rel))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn clean_path(p: &Path) -> String {
+    show(p)
 }
 
 fn size_limit(dest: &Path, packed: u64) -> Result<u64> {

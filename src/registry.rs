@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 pub const SCHEMA: u32 = 1;
 /// Used for .deb records, so that tuck 0.1 refuses them instead of mishandling them.
 pub const SCHEMA_DEB: u32 = 2;
+/// Has a menu entry, which tuck 0.2 and older would leave behind.
+pub const SCHEMA_MENU: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct Dirs {
@@ -20,6 +22,8 @@ pub struct Dirs {
     pub registry: PathBuf,
     pub state: PathBuf,
     pub bin: PathBuf,
+    /// Where desktops look for menu entries.
+    pub menu: PathBuf,
 }
 
 impl Dirs {
@@ -31,9 +35,8 @@ impl Dirs {
                 .filter(|p| p.is_absolute())
         };
         let home = var("HOME").context("HOME is not set to an absolute path")?;
-        let data = var("XDG_DATA_HOME")
-            .unwrap_or_else(|| home.join(".local/share"))
-            .join("tuck");
+        let share = var("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
+        let data = share.join("tuck");
         let state = var("XDG_STATE_HOME")
             .unwrap_or_else(|| home.join(".local/state"))
             .join("tuck");
@@ -45,6 +48,7 @@ impl Dirs {
             registry: state.join("registry"),
             state,
             bin,
+            menu: share.join("applications"),
         })
     }
     pub fn create(&self) -> Result<()> {
@@ -92,18 +96,24 @@ pub struct Record {
     /// Set when dpkg owns the files; `commands` are then relative to `/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deb: Option<DebInfo>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu: bool,
+}
+
+/// The oldest format that can express a record, so older versions of tuck keep
+/// working with the ones they understand and refuse the rest.
+pub fn schema_for(deb: bool, menu: bool) -> u32 {
+    match (deb, menu) {
+        (true, _) => SCHEMA_DEB,
+        (_, true) => SCHEMA_MENU,
+        _ => SCHEMA,
+    }
 }
 
 impl Record {
     /// Records steer deletions, so never trust one that points elsewhere.
     pub fn validate(&self) -> Result<()> {
-        if self.schema
-            != if self.deb.is_some() {
-                SCHEMA_DEB
-            } else {
-                SCHEMA
-            }
-        {
+        if self.schema != schema_for(self.deb.is_some(), self.menu) {
             bail!(
                 "record for '{}' was written by a different tuck version (schema {})",
                 self.id,

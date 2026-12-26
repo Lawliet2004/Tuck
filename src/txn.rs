@@ -6,6 +6,7 @@
 //! otherwise undo it. Both are the same operation, `converge`, with the records
 //! swapped, and it is safe to repeat.
 use crate::deb;
+use crate::menu;
 use crate::registry::{self, Dirs, Record};
 use crate::util::{self, step};
 use anyhow::{Context, Result, bail};
@@ -55,6 +56,16 @@ pub struct Journal {
     deb: Option<deb::Plan>,
 }
 
+/// Readable by an older tuck only if it understands both records.
+fn journal_schema(old: Option<&Record>, new: Option<&Record>) -> u32 {
+    [old, new]
+        .into_iter()
+        .flatten()
+        .map(|r| r.schema)
+        .max()
+        .unwrap_or(registry::SCHEMA)
+}
+
 impl Journal {
     pub fn for_deb(
         new: Record,
@@ -91,7 +102,7 @@ pub fn install(
 ) -> Result<SourceFate> {
     new.validate()?;
     let j = Journal {
-        schema: registry::SCHEMA,
+        schema: journal_schema(old.as_ref(), Some(&new)),
         txid: new.txid.clone(),
         id: new.id.clone(),
         old,
@@ -126,13 +137,18 @@ fn apply(dirs: &Dirs, tree: &Path, new: &Record, old: Option<&Record>) -> Result
     step()?;
     fs::rename(tree, app.join(&new.release)).context("cannot move the app into place")?;
     point_current(dirs, new, &new.txid)?;
-    for (cmd, rel) in &new.commands {
-        ensure_link(dirs, &new.id, cmd, rel, old, &new.txid)?;
+    if new.menu {
+        fs::create_dir_all(&dirs.menu)
+            .with_context(|| format!("cannot create {}", dirs.menu.display()))?;
+    }
+    for l in links(dirs, new) {
+        ensure_link(&l, old.and_then(|o| same(dirs, o, &l)).as_ref(), &new.txid)?;
     }
     verify(dirs, new)?;
     // Data must be on disk before the record that vouches for it.
     step()?;
-    for d in [&app, &dirs.bin] {
+    let menu = new.menu.then_some(&dirs.menu);
+    for d in [&app, &dirs.bin].into_iter().chain(menu) {
         let f = fs::File::open(d).with_context(|| format!("cannot open {}", d.display()))?;
         rustix::fs::syncfs(&f)
             .map_err(std::io::Error::from)
@@ -144,7 +160,7 @@ fn apply(dirs: &Dirs, tree: &Path, new: &Record, old: Option<&Record>) -> Result
 
 pub fn remove(dirs: &Dirs, old: Record) -> Result<()> {
     let j = Journal {
-        schema: registry::SCHEMA,
+        schema: old.schema,
         txid: new_txid(),
         id: old.id.clone(),
         old: Some(old),
@@ -204,13 +220,7 @@ pub fn recover(dirs: &Dirs, may_change_system: bool) -> Result<()> {
         Ok(text) => {
             let j: Journal = serde_json::from_slice(&text)
                 .with_context(|| format!("{} is damaged; not changing anything", path.display()))?;
-            if j.schema
-                != if j.deb.is_some() {
-                    registry::SCHEMA_DEB
-                } else {
-                    registry::SCHEMA
-                }
-            {
+            if j.schema != journal_schema(j.old.as_ref(), j.new.as_ref()) {
                 bail!("{} was written by a different tuck version", path.display());
             }
             registry::validate_name(&j.id)?;
@@ -303,27 +313,27 @@ fn converge(
     discard: Option<&Record>,
 ) -> Result<()> {
     let app = dirs.app(&j.id);
-    for tmp in [temp_link(&dirs.bin, &j.txid), temp_link(&app, &j.txid)] {
+    for tmp in [&dirs.bin, &app, &dirs.menu].map(|d| temp_link(d, &j.txid)) {
         util::remove_file_if_present(&tmp)?;
     }
     if let Some(k) = keep {
         point_current(dirs, k, &j.txid)?;
-        for (cmd, rel) in &k.commands {
+        for l in links(dirs, k) {
+            let other = discard.and_then(|d| same(dirs, d, &l));
             // Someone may have replaced a command since; theirs wins.
-            if let Err(e) = ensure_link(dirs, &k.id, cmd, rel, discard, &j.txid) {
+            if let Err(e) = ensure_link(&l, other.as_ref(), &j.txid) {
                 eprintln!("warning: {e:#}");
             }
         }
     }
     let Some(d) = discard else { return Ok(()) };
-    for (cmd, rel) in &d.commands {
-        if keep.is_some_and(|k| k.commands.contains_key(cmd)) {
+    for l in links(dirs, d) {
+        if keep.is_some_and(|k| same(dirs, k, &l).is_some()) {
             continue;
         }
-        let link = dirs.bin.join(cmd);
-        if read_link(&link)?.is_some_and(|t| t == dirs.link_target(&d.id, rel)) {
+        if read_link(&l.path())?.is_some_and(|t| t == l.target) {
             step()?;
-            util::remove_file_if_present(&link)?;
+            util::remove_file_if_present(&l.path())?;
         }
     }
     if keep.is_none_or(|k| k.release != d.release) {
@@ -401,36 +411,119 @@ fn point_current(dirs: &Dirs, r: &Record, txid: &str) -> Result<()> {
     swap_link(&app, "current", Path::new(&r.release), txid)
 }
 
-fn ensure_link(
-    dirs: &Dirs,
-    id: &str,
-    cmd: &str,
-    rel: &str,
-    other: Option<&Record>,
-    txid: &str,
-) -> Result<()> {
-    let link = dirs.bin.join(cmd);
-    let want = dirs.link_target(id, rel);
-    match read_link(&link)? {
-        Some(t) if t == want => return Ok(()),
+/// A symlink tuck keeps outside the app's own folder.
+struct Link {
+    dir: PathBuf,
+    name: String,
+    target: PathBuf,
+}
+impl Link {
+    fn path(&self) -> PathBuf {
+        self.dir.join(&self.name)
+    }
+}
+
+fn links(dirs: &Dirs, r: &Record) -> Vec<Link> {
+    let mut v: Vec<_> = r
+        .commands
+        .iter()
+        .map(|(cmd, rel)| Link {
+            dir: dirs.bin.clone(),
+            name: cmd.clone(),
+            target: dirs.link_target(&r.id, rel),
+        })
+        .collect();
+    if r.menu {
+        v.push(Link {
+            dir: dirs.menu.clone(),
+            name: format!("tuck-{}.desktop", r.id),
+            target: dirs.link_target(&r.id, menu::FILE),
+        });
+    }
+    v
+}
+
+/// The link `r` keeps at the same place as `l`.
+fn same(dirs: &Dirs, r: &Record, l: &Link) -> Option<Link> {
+    links(dirs, r).into_iter().find(|o| o.path() == l.path())
+}
+
+fn ensure_link(l: &Link, other: Option<&Link>, txid: &str) -> Result<()> {
+    match read_link(&l.path())? {
+        Some(t) if t == l.target => return Ok(()),
         // Ours, from the other version of this app: swap it atomically.
-        Some(t)
-            if other
-                .and_then(|o| o.commands.get(cmd))
-                .is_some_and(|r| t == dirs.link_target(id, r)) =>
-        {
-            return swap_link(&dirs.bin, cmd, &want, txid);
+        Some(t) if other.is_some_and(|o| t == o.target) => {
+            return swap_link(&l.dir, &l.name, &l.target, txid);
         }
         _ => {}
     }
     step()?;
     // Fails if anything exists, so a file tuck doesn't own is never replaced.
-    symlink(&want, &link).with_context(|| {
+    symlink(&l.target, l.path()).with_context(|| {
         format!(
             "{} is not managed by tuck, or cannot be created",
-            link.display()
+            l.path().display()
         )
     })
+}
+
+/// Check an installed app and put back what can safely be put back.
+/// Returns what was fixed and what still needs attention.
+pub fn repair(dirs: &Dirs, r: &Record) -> (Vec<String>, Vec<String>) {
+    let (mut fixed, mut wrong) = (Vec::new(), Vec::new());
+    let app = dirs.app(&r.id);
+    if !app.join(&r.release).is_dir() {
+        wrong.push(format!(
+            "its files are gone; reinstall it, or run: tuck remove {}",
+            r.id
+        ));
+        return (fixed, wrong);
+    }
+    let txid = new_txid();
+    let mut attempt = |ok: bool, what: String, fix: &dyn Fn() -> Result<()>| {
+        if !ok {
+            match fix() {
+                Ok(()) => fixed.push(what),
+                Err(e) => wrong.push(format!("{e:#}")),
+            }
+        }
+    };
+    let current =
+        matches!(read_link(&app.join("current")), Ok(Some(t)) if t == Path::new(&r.release));
+    attempt(current, "its version link".into(), &|| {
+        point_current(dirs, r, &txid)
+    });
+    for l in links(dirs, r) {
+        let ok = matches!(read_link(&l.path()), Ok(Some(t)) if t == l.target);
+        attempt(ok, format!("the link {}", l.path().display()), &|| {
+            fs::create_dir_all(&l.dir)?;
+            ensure_link(&l, None, &txid)
+        });
+    }
+    if wrong.is_empty()
+        && let Err(e) = verify(dirs, r)
+    {
+        wrong.push(format!("{e:#}"));
+    }
+    (fixed, wrong)
+}
+
+/// Links into tuck's folder that no installed app accounts for.
+pub fn stray_links(dirs: &Dirs, apps: &[Record]) -> Vec<PathBuf> {
+    let known: Vec<_> = apps
+        .iter()
+        .flat_map(|r| links(dirs, r))
+        .map(|l| l.path())
+        .collect();
+    [&dirs.bin, &dirs.menu]
+        .into_iter()
+        .filter_map(|d| fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !known.contains(p))
+        .filter(|p| fs::read_link(p).is_ok_and(|t| t.starts_with(&dirs.apps)))
+        .collect()
 }
 
 /// Would installing `cmd` overwrite something tuck doesn't own?
@@ -448,6 +541,9 @@ pub fn link_conflict(dirs: &Dirs, id: &str, cmd: &str, old: Option<&Record>) -> 
 fn verify(dirs: &Dirs, r: &Record) -> Result<()> {
     let root = dirs.app(&r.id).join(&r.release);
     let root = fs::canonicalize(&root).context("installed files are missing")?;
+    if r.menu && !root.join(menu::FILE).is_file() {
+        bail!("the menu entry is missing");
+    }
     for cmd in r.commands.keys() {
         let link = dirs.bin.join(cmd);
         let real =
