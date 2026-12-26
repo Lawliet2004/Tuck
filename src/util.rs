@@ -35,6 +35,16 @@ impl std::fmt::Display for Interrupted {
 }
 impl std::error::Error for Interrupted {}
 
+/// tuck could not finish or undo a system change; the text says how to repair it.
+#[derive(Debug)]
+pub struct NeedsAttention(pub String);
+impl std::fmt::Display for NeedsAttention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NeedsAttention {}
+
 pub fn check_interrupt() -> Result<()> {
     if interrupted() {
         return Err(Interrupted.into());

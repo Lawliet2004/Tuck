@@ -463,7 +463,10 @@ fn damaged_archives_never_install() {
     h.fails(&["-y", "demo.tgz"], "damaged");
     for (data, want) in [
         (&b""[..], "empty"),
-        (b"!<arch>\ndebian-binary   1 0 0 100644 4 `\n2.0\n", ".deb"),
+        (
+            b"!<arch>\ndebian-binary   1 0 0 100644 4 `\n2.0\n",
+            "damaged",
+        ),
         (b"\x7fELF\x02\x01\x01\0AI\x02\0\0\0\0\0", "AppImage"),
         (b"#!/bin/sh\nrm -rf /\n", "script"),
     ] {

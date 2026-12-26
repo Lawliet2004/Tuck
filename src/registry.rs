@@ -1,4 +1,5 @@
 //! Where things live, and the record kept for each installed app.
+use crate::deb::{self, DebInfo};
 use crate::util;
 use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
@@ -9,6 +10,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 
 pub const SCHEMA: u32 = 1;
+/// Used for .deb records, so that tuck 0.1 refuses them instead of mishandling them.
+pub const SCHEMA_DEB: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct Dirs {
@@ -86,20 +89,32 @@ pub struct Record {
     pub size: u64,
     /// Command name -> path inside the release.
     pub commands: BTreeMap<String, String>,
+    /// Set when dpkg owns the files; `commands` are then relative to `/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deb: Option<DebInfo>,
 }
 
 impl Record {
     /// Records steer deletions, so never trust one that points elsewhere.
     pub fn validate(&self) -> Result<()> {
-        if self.schema != SCHEMA {
+        if self.schema
+            != if self.deb.is_some() {
+                SCHEMA_DEB
+            } else {
+                SCHEMA
+            }
+        {
             bail!(
-                "record for '{}' has schema {}, but this tuck understands {SCHEMA}",
+                "record for '{}' was written by a different tuck version (schema {})",
                 self.id,
                 self.schema
             );
         }
         validate_name(&self.id)?;
         validate_name(&self.release)?;
+        if let Some(d) = &self.deb {
+            deb::check_package(&d.package)?;
+        }
         for (cmd, rel) in &self.commands {
             validate_name(cmd)?;
             if rel.is_empty()

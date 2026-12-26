@@ -30,6 +30,7 @@ pub enum Format {
     PackedElf(Comp),
     Tar(Comp),
     Zip,
+    Deb,
 }
 
 impl Format {
@@ -38,6 +39,7 @@ impl Format {
             Self::Elf | Self::PackedElf(_) => "standalone executable",
             Self::Tar(_) => "tar archive",
             Self::Zip => "zip archive",
+            Self::Deb => "Debian package",
         }
     }
 }
@@ -61,6 +63,9 @@ pub fn detect(f: &mut File) -> Result<Format> {
             return Ok(Format::Elf);
         }
         h if h.starts_with(b"PK\x03\x04") => return Ok(Format::Zip),
+        h if h.starts_with(b"!<arch>\n") && h.get(8..21) == Some(b"debian-binary") => {
+            return Ok(Format::Deb);
+        }
         [0x1f, 0x8b, ..] => Comp::Gz,
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Comp::Xz,
         [0x28, 0xb5, 0x2f, 0xfd, ..] => Comp::Zst,
@@ -89,7 +94,7 @@ pub fn is_appimage(head: &[u8]) -> bool {
 
 fn check_elf_head(h: &[u8]) -> Result<()> {
     if is_appimage(h) {
-        bail!("this is an AppImage; tuck 0.1 doesn't support those yet");
+        bail!("this is an AppImage; tuck doesn't support those yet");
     }
     Ok(())
 }
@@ -118,17 +123,13 @@ fn reject(h: &[u8]) -> anyhow::Error {
         };
     }
     if h.starts_with(b"!<arch>\n") {
-        return if h.get(8..21) == Some(b"debian-binary") {
-            anyhow!("this is a .deb package; tuck 0.1 doesn't support those yet")
-        } else {
-            anyhow!("this is a static library, not an app")
-        };
+        return anyhow!("this is a static library, not an app");
     }
     if h.starts_with(&[0xed, 0xab, 0xee, 0xdb]) {
         return anyhow!("this is an .rpm package, which tuck doesn't support");
     }
     if h.starts_with(b"flatpak\0") || h.starts_with(b"xdg-app\0") {
-        return anyhow!("this is a Flatpak bundle; tuck 0.1 doesn't support those yet");
+        return anyhow!("this is a Flatpak bundle; tuck doesn't support those yet");
     }
     if h.starts_with(b"7z\xbc\xaf\x27\x1c") {
         return anyhow!("this is a 7z archive, which tuck doesn't support");
@@ -205,6 +206,7 @@ pub fn unpack(f: &mut File, format: Format, dest: &Path, single: &str) -> Result
         }
         Format::Tar(c) => x.tar(Guarded::new(decoder(c, f.try_clone()?)?, limit))?,
         Format::Zip => x.zip(f, limit)?,
+        Format::Deb => bail!("a .deb is installed by apt, not unpacked"),
     }
     x.finish()?;
     let root = strip_root(dest)?;
@@ -534,7 +536,7 @@ mod tests {
             msg(b"\n<!DOCTYPE html><html><title>404 Not\x1b Found</title>")
                 .contains("\"404 Not? Found\"")
         );
-        assert!(msg(b"!<arch>\ndebian-binary   ").contains(".deb"));
+        assert!(msg(b"!<arch>\nfoo.o/   ").contains("static library"));
         assert!(msg(b"#!/bin/sh\n").contains("script"));
         assert!(msg(b"{\"message\":\"Not Found\"}").contains("data response"));
         assert!(msg(b"MZ\x90").contains("Windows"));

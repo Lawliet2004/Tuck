@@ -140,7 +140,7 @@ fn candidates(root: &Path, app: Option<&str>) -> Result<(Vec<Candidate>, Option<
             Program::No => continue,
             Program::AppImage => {
                 problem.get_or_insert(
-                    "it contains an AppImage; tuck 0.1 doesn't support those yet".into(),
+                    "it contains an AppImage; tuck doesn't support those yet".into(),
                 );
                 continue;
             }

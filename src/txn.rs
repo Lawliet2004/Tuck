@@ -5,6 +5,7 @@
 //! the two: if the registry holds the journal's outcome, finish the job,
 //! otherwise undo it. Both are the same operation, `converge`, with the records
 //! swapped, and it is safe to repeat.
+use crate::deb;
 use crate::registry::{self, Dirs, Record};
 use crate::util::{self, step};
 use anyhow::{Context, Result, bail};
@@ -43,13 +44,34 @@ impl SourceFile {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Journal {
+pub struct Journal {
     schema: u32,
-    txid: String,
+    pub txid: String,
     id: String,
     old: Option<Record>,
     new: Option<Record>,
     delete_source: Option<SourceFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deb: Option<deb::Plan>,
+}
+
+impl Journal {
+    pub fn for_deb(
+        new: Record,
+        old: Option<Record>,
+        plan: deb::Plan,
+        delete_source: Option<SourceFile>,
+    ) -> Self {
+        Self {
+            schema: registry::SCHEMA_DEB,
+            txid: new.txid.clone(),
+            id: new.id.clone(),
+            old,
+            new: Some(new),
+            delete_source,
+            deb: Some(plan),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -75,6 +97,7 @@ pub fn install(
         old,
         new: Some(new.clone()),
         delete_source,
+        deb: None,
     };
     write_journal(dirs, &j)?;
     let applied = apply(dirs, tree, &new, j.old.as_ref());
@@ -127,6 +150,7 @@ pub fn remove(dirs: &Dirs, old: Record) -> Result<()> {
         old: Some(old),
         new: None,
         delete_source: None,
+        deb: None,
     };
     write_journal(dirs, &j)?;
     let commit = || -> Result<()> {
@@ -139,8 +163,39 @@ pub fn remove(dirs: &Dirs, old: Record) -> Result<()> {
     committed
 }
 
+/// dpkg has the package installed and checked: make it official.
+pub fn commit_deb(dirs: &Dirs, j: &Journal) -> Result<SourceFate> {
+    let new = j.new.as_ref().context("journal has no new record")?;
+    step()?;
+    util::write_atomic(&dirs.record(&j.id), &serde_json::to_vec_pretty(new)?)?;
+    // Committed. Problems from here on are cleanup problems, not failures.
+    step().and_then(|()| finish_deb(dirs, j)).or_else(|e| {
+        eprintln!(
+            "warning: installed, but cleanup is unfinished: {e:#}. The next tuck command will retry."
+        );
+        Ok(SourceFate::Kept("cleanup is unfinished".into()))
+    })
+}
+
+fn finish_deb(dirs: &Dirs, j: &Journal) -> Result<SourceFate> {
+    let fate = j
+        .delete_source
+        .as_ref()
+        .map_or(SourceFate::NotRequested, delete_source);
+    drop_journal(dirs, j)?;
+    Ok(fate)
+}
+
+/// Forget a package's record. dpkg has already removed it.
+pub fn forget(dirs: &Dirs, id: &str) -> Result<()> {
+    util::remove_file_if_present(&dirs.record(id))?;
+    util::fsync_dir(&dirs.registry)
+}
+
 /// Finish or undo whatever an earlier run left behind. Requires the lock.
-pub fn recover(dirs: &Dirs) -> Result<()> {
+/// `may_change_system` is false for commands that only read: undoing a .deb
+/// needs root, and `tuck list` should never ask for a password.
+pub fn recover(dirs: &Dirs, may_change_system: bool) -> Result<()> {
     let path = dirs.journal();
     util::remove_file_if_present(&path.with_extension("tmp"))?;
     match fs::read(&path) {
@@ -149,7 +204,13 @@ pub fn recover(dirs: &Dirs) -> Result<()> {
         Ok(text) => {
             let j: Journal = serde_json::from_slice(&text)
                 .with_context(|| format!("{} is damaged; not changing anything", path.display()))?;
-            if j.schema != registry::SCHEMA {
+            if j.schema
+                != if j.deb.is_some() {
+                    registry::SCHEMA_DEB
+                } else {
+                    registry::SCHEMA
+                }
+            {
                 bail!("{} was written by a different tuck version", path.display());
             }
             registry::validate_name(&j.id)?;
@@ -160,9 +221,23 @@ pub fn recover(dirs: &Dirs) -> Result<()> {
                     bail!("{} is inconsistent; not changing anything", path.display());
                 }
             }
-            let done = committed(dirs, &j)?;
-            settle(dirs, &j)
-                .with_context(|| format!("cannot recover the interrupted change to '{}'", j.id))?;
+            if let Some(p) = &j.deb {
+                p.validate()?;
+                if !may_change_system {
+                    eprintln!(
+                        "note: an install of '{}' was interrupted; the next install or removal will sort it out",
+                        j.id
+                    );
+                    return Ok(());
+                }
+            }
+            let mut done = committed(dirs, &j)?;
+            match &j.deb {
+                None => settle(dirs, &j).map(|_| ()),
+                Some(_) if done => finish_deb(dirs, &j).map(|_| ()),
+                Some(p) => deb::recover(dirs, &j, p).map(|stands| done = stands),
+            }
+            .with_context(|| format!("cannot recover the interrupted change to '{}'", j.id))?;
             let what = if j.new.is_some() {
                 "install"
             } else {
@@ -184,7 +259,7 @@ pub fn recover(dirs: &Dirs) -> Result<()> {
     Ok(())
 }
 
-fn write_journal(dirs: &Dirs, j: &Journal) -> Result<()> {
+pub fn write_journal(dirs: &Dirs, j: &Journal) -> Result<()> {
     util::write_atomic(&dirs.journal(), &serde_json::to_vec_pretty(j)?)
 }
 
@@ -210,11 +285,15 @@ fn settle(dirs: &Dirs, j: &Journal) -> Result<SourceFate> {
         Some(src) if done => delete_source(src),
         _ => SourceFate::NotRequested,
     };
+    drop_journal(dirs, j)?;
+    Ok(fate)
+}
+
+pub fn drop_journal(dirs: &Dirs, j: &Journal) -> Result<()> {
     util::remove_file_if_present(&dirs.record(&j.id).with_extension("tmp"))?;
     step()?;
     util::remove_file_if_present(&dirs.journal())?;
-    util::fsync_dir(&dirs.state)?;
-    Ok(fate)
+    util::fsync_dir(&dirs.state)
 }
 
 fn converge(

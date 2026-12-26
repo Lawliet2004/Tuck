@@ -1,5 +1,6 @@
 //! tuck: install an app from a URL or file, then delete the installer.
 mod archive;
+mod deb;
 mod elf;
 mod fetch;
 mod registry;
@@ -53,6 +54,9 @@ enum Cmd {
     Remove {
         #[arg(required = true)]
         apps: Vec<String>,
+        /// Also delete a .deb package's system-wide settings
+        #[arg(long)]
+        purge: bool,
         /// Don't ask
         #[arg(short, long)]
         yes: bool,
@@ -91,6 +95,11 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // This one matters even after Ctrl-C.
+            if e.downcast_ref::<util::NeedsAttention>().is_some() {
+                eprintln!("tuck: {e:#}");
+                return ExitCode::from(3);
+            }
             // An interruption can surface wrapped inside an I/O error.
             if util::interrupted() {
                 eprintln!("tuck: {}", util::Interrupted);
@@ -106,7 +115,9 @@ fn run(cli: Cli) -> Result<()> {
     let dirs = Dirs::from_env()?;
     // `sudo tuck` would leave root-owned files in somebody's home.
     if rustix::process::geteuid().is_root() && std::env::var_os("SUDO_UID").is_some() {
-        bail!("don't use sudo: tuck installs into your home folder and needs no root");
+        bail!(
+            "don't use sudo: tuck keeps its records in your home folder, and asks for root itself when a .deb needs it"
+        );
     }
     util::install_signal_handlers()?;
     match cli.cmd {
@@ -118,7 +129,7 @@ fn run(cli: Cli) -> Result<()> {
         None => install(&dirs, cli.install),
         Some(Cmd::List { json }) => list(&dirs, json),
         Some(Cmd::Info { app, json }) => info(&dirs, &app, json),
-        Some(Cmd::Remove { apps, yes }) => remove(&dirs, &apps, yes),
+        Some(Cmd::Remove { apps, purge, yes }) => remove(&dirs, &apps, purge, yes),
     }
 }
 
@@ -126,7 +137,7 @@ fn run(cli: Cli) -> Result<()> {
 fn recover_if_idle(dirs: &Dirs) {
     if dirs.journal().exists()
         && let Err(e) =
-            registry::try_lock(dirs).and_then(|l| l.map_or(Ok(()), |_l| txn::recover(dirs)))
+            registry::try_lock(dirs).and_then(|l| l.map_or(Ok(()), |_l| txn::recover(dirs, false)))
     {
         eprintln!("warning: {e:#}");
     }
@@ -151,6 +162,12 @@ fn list(dirs: &Dirs, json: bool) -> Result<()> {
     if apps.is_empty() {
         return out("No apps installed with tuck.");
     }
+    // apt may have upgraded or removed a package since; dpkg knows best.
+    let sys = apps
+        .iter()
+        .any(|a| a.deb.is_some())
+        .then(deb::System::read)
+        .transpose()?;
     let w = apps.iter().map(|a| a.id.len()).max().unwrap_or(0);
     for a in &apps {
         let cmds: Vec<_> = a.commands.keys().map(String::as_str).collect();
@@ -162,12 +179,23 @@ fn list(dirs: &Dirs, json: bool) -> Result<()> {
         out(&format!(
             "{:w$}  {:12}  {:>9}  {}{more}",
             a.id,
-            a.version.as_deref().unwrap_or("-"),
+            live_version(a, sys.as_ref()),
             human(a.size),
             cmds[..cmds.len().min(5)].join(", "),
         ))?;
     }
     Ok(())
+}
+
+fn live_version(r: &Record, sys: Option<&deb::System>) -> String {
+    match (&r.deb, sys) {
+        (Some(d), Some(s)) => match s.healthy(&d.package) {
+            Some(v) => v.to_string(),
+            None if s.absent(&d.package) => "(removed)".into(),
+            None => "(broken)".into(),
+        },
+        _ => r.version.clone().unwrap_or_else(|| "-".into()),
+    }
 }
 
 fn info(dirs: &Dirs, app: &str, json: bool) -> Result<()> {
@@ -184,10 +212,18 @@ fn info(dirs: &Dirs, app: &str, json: bool) -> Result<()> {
     ))?;
     out(&format!("  From      {}", clean(&r.source)))?;
     out(&format!("  SHA-256   {}", r.sha256))?;
-    out(&format!(
-        "  Folder    {}",
-        dirs.app(&r.id).join(&r.release).display()
-    ))?;
+    if let Some(d) = &r.deb {
+        let now = live_version(&r, Some(&deb::System::read()?));
+        out(&format!("  Package   {} {now}, managed by dpkg", d.package))?;
+        if !d.dependencies.is_empty() {
+            out(&format!("  Brought   {}", d.dependencies.join(", ")))?;
+        }
+    } else {
+        out(&format!(
+            "  Folder    {}",
+            dirs.app(&r.id).join(&r.release).display()
+        ))?;
+    }
     out(&format!("  Size      {}", human(r.size)))?;
     for (cmd, rel) in &r.commands {
         out(&format!("  Command   {cmd} -> {rel}"))?;
@@ -195,16 +231,30 @@ fn info(dirs: &Dirs, app: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn remove(dirs: &Dirs, apps: &[String], yes: bool) -> Result<()> {
+fn remove(dirs: &Dirs, apps: &[String], purge: bool, yes: bool) -> Result<()> {
     dirs.create()?;
     let _lock = registry::lock(dirs)?;
-    txn::recover(dirs)?;
+    txn::recover(dirs, true)?;
     let mut recs: Vec<Record> = Vec::new();
     for a in apps {
         let r = registry::load(dirs, a)?
             .with_context(|| format!("'{a}' is not installed with tuck"))?;
         if !recs.contains(&r) {
             recs.push(r);
+        }
+    }
+    let (debs, recs): (Vec<_>, Vec<_>) = recs.into_iter().partition(|r| r.deb.is_some());
+    let mut packages = Vec::new();
+    if !debs.is_empty() {
+        let sys = deb::System::read()?;
+        packages.extend(
+            debs.iter()
+                .filter_map(|r| r.deb.as_ref())
+                .map(|d| d.package.clone()),
+        );
+        packages.retain(|p| purge || !sys.absent(p));
+        if !packages.is_empty() {
+            deb::check_removal(&packages)?;
         }
     }
     if !yes {
@@ -215,7 +265,33 @@ fn remove(dirs: &Dirs, apps: &[String], yes: bool) -> Result<()> {
                 human(r.size)
             );
         }
+        for r in &debs {
+            eprintln!(
+                "  Remove  {} ({}), via apt, needs sudo",
+                r.id,
+                human(r.size)
+            );
+        }
         confirm()?;
+    }
+    if !debs.is_empty() {
+        if !packages.is_empty() {
+            deb::authenticate()?;
+            deb::remove(&packages, purge, !yes && std::io::stdin().is_terminal())?;
+        }
+        let mut brought = Vec::new();
+        for r in debs {
+            txn::forget(dirs, &r.id)?;
+            out(&format!("Removed {}.", r.id))?;
+            brought.extend(r.deb.into_iter().flat_map(|d| d.dependencies));
+        }
+        let unused = deb::unused(&brought);
+        if !unused.is_empty() {
+            eprintln!(
+                "note: no longer needed: {}. To remove unused packages: sudo apt autoremove",
+                unused.join(", ")
+            );
+        }
     }
     for r in recs {
         util::check_interrupt()?;
@@ -254,7 +330,7 @@ fn install(dirs: &Dirs, a: InstallArgs) -> Result<()> {
     }
     dirs.create()?;
     let _lock = registry::lock(dirs)?;
-    txn::recover(dirs)?;
+    txn::recover(dirs, true)?;
 
     let txid = txn::new_txid();
     let staging = Staging(dirs.staging.join(&txid));
@@ -312,6 +388,21 @@ fn install(dirs: &Dirs, a: InstallArgs) -> Result<()> {
     // Detect and unpack
     let format =
         archive::detect(&mut file).with_context(|| format!("cannot install {}", clean(target)))?;
+    if format == archive::Format::Deb {
+        drop(file);
+        return install_deb(
+            dirs,
+            &a,
+            &staging,
+            Fetched {
+                txid,
+                source,
+                sha256,
+                packed,
+                local,
+            },
+        );
+    }
     let (guessed, version) = select::guess(&file_name);
     let named = a.name.as_ref().map(|n| n.to_ascii_lowercase()).or(guessed);
     let tree = staging.0.join("tree");
@@ -382,6 +473,11 @@ fn install(dirs: &Dirs, a: InstallArgs) -> Result<()> {
 
     // Plan
     let old = registry::load(dirs, &id)?;
+    if old.as_ref().is_some_and(|o| o.deb.is_some()) {
+        bail!(
+            "'{id}' is already installed from a .deb. Remove it first, or pass --name to have both"
+        );
+    }
     let mut taken = Vec::new();
     for cmd in choice.commands.keys() {
         if txn::link_conflict(dirs, &id, cmd, old.as_ref())? {
@@ -479,21 +575,164 @@ fn install(dirs: &Dirs, a: InstallArgs) -> Result<()> {
         version,
         source,
         sha256,
-        installed_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
+        installed_at: now(),
         size,
         commands: choice.commands.clone(),
+        deb: None,
     };
     let fate = txn::install(dirs, &root, rec, old, delete.clone())?;
     out(&format!("Installed {id}. Run: {}", choice.primary))?;
-    match (fate, delete) {
-        (SourceFate::Deleted, Some(s)) => out(&format!("Deleted {}", s.path.display()))?,
-        (SourceFate::Kept(why), Some(s)) => eprintln!("warning: kept {}: {why}", s.path.display()),
-        _ => {}
-    }
+    report_source(fate, delete)?;
     path_hint(dirs, &choice.primary);
     Ok(())
+}
+
+struct Fetched {
+    txid: String,
+    source: String,
+    sha256: String,
+    packed: u64,
+    local: Option<(SourceFile, bool)>,
+}
+
+fn install_deb(dirs: &Dirs, a: &InstallArgs, staging: &Staging, f: Fetched) -> Result<()> {
+    if a.name.is_some() || !a.bin.is_empty() {
+        bail!("--name and --bin don't apply to a .deb; the package decides");
+    }
+    // Install a private copy, so what was checked is what root installs.
+    let deb = staging.0.join("package.deb");
+    match &f.local {
+        Some((s, _)) => {
+            fs::copy(&s.path, &deb).context("cannot copy the package")?;
+            if fetch::sha256(&mut File::open(&deb)?)? != f.sha256 {
+                bail!("{} changed while it was being read", s.path.display());
+            }
+        }
+        None => fs::rename(staging.0.join("download.part"), &deb)?,
+    }
+    let p = deb::inspect(&deb)?;
+    let old = registry::load(dirs, &p.name)?;
+    if old.as_ref().is_some_and(|o| o.deb.is_none()) {
+        bail!(
+            "'{0}' is already installed from an archive. Remove it first: tuck remove {0}",
+            p.name
+        );
+    }
+    let plan = deb::plan(&deb, &p)?;
+
+    let delete = f
+        .local
+        .as_ref()
+        .filter(|(_, link)| !a.keep && !link)
+        .map(|(s, _)| s.clone());
+    let deps: Vec<_> = plan
+        .added
+        .iter()
+        .map(|x| x.name.clone())
+        .filter(|n| *n != plan.package)
+        .collect();
+    eprintln!("  {} {} · Debian package · {}", p.name, p.version, p.arch);
+    eprintln!("  Installs   {} with apt, needs sudo", human(p.size));
+    if !deps.is_empty() {
+        eprintln!(
+            "  Adds       {} it depends on: {}",
+            deps.len(),
+            deps.join(", ")
+        );
+    }
+    for (n, old, new) in &plan.upgraded {
+        eprintln!("  Upgrades   {n} {old} to {new}");
+    }
+    match &plan.previous {
+        Some(_) if plan.reinstall() => eprintln!("  Reinstalls the same version"),
+        Some(v) => eprintln!("  Replaces   {v}"),
+        None => {}
+    }
+    if !plan.restorable && !plan.reinstall() {
+        eprintln!(
+            "  Warning    apt can't download the old version, so a failed upgrade could not be undone"
+        );
+    }
+    if p.has_scripts {
+        let repo = if p.adds_repo {
+            ", and may add an apt repository"
+        } else {
+            ""
+        };
+        eprintln!("  Note       runs its own setup scripts as root{repo}");
+    }
+    match (&delete, &f.local) {
+        (Some(s), _) => eprintln!(
+            "  Then       deletes {} ({})",
+            s.path.display(),
+            human(f.packed)
+        ),
+        (None, Some((s, true))) if !a.keep => {
+            eprintln!("  Keeps      {} (it is a link)", s.path.display())
+        }
+        _ => {}
+    }
+    if a.dry_run {
+        eprintln!("Dry run: nothing was changed.");
+        return Ok(());
+    }
+    if !a.yes {
+        confirm()?;
+    }
+    util::check_interrupt()?;
+
+    let mut dependencies = old
+        .as_ref()
+        .and_then(|o| o.deb.clone())
+        .map_or(vec![], |d| d.dependencies);
+    dependencies.extend(deps);
+    dependencies.sort();
+    dependencies.dedup();
+    let rec = Record {
+        schema: registry::SCHEMA_DEB,
+        id: p.name.clone(),
+        version: Some(p.version),
+        release: "dpkg".into(),
+        txid: f.txid,
+        source: f.source,
+        sha256: f.sha256,
+        installed_at: now(),
+        size: p.size,
+        commands: p.commands.clone(),
+        deb: Some(deb::DebInfo {
+            package: plan.package.clone(),
+            dependencies,
+        }),
+    };
+    let interactive = !a.yes && std::io::stdin().is_terminal();
+    let fate = deb::install(dirs, &deb, rec, old, plan, delete.clone(), interactive)?;
+    match p
+        .commands
+        .keys()
+        .find(|c| **c == p.name)
+        .or(p.commands.keys().next())
+    {
+        Some(c) => out(&format!("Installed {}. Run: {c}", p.name))?,
+        None => out(&format!("Installed {}.", p.name))?,
+    }
+    report_source(fate, delete)
+}
+
+fn report_source(fate: SourceFate, delete: Option<SourceFile>) -> Result<()> {
+    match (fate, delete) {
+        (SourceFate::Deleted, Some(s)) => out(&format!("Deleted {}", s.path.display())),
+        (SourceFate::Kept(why), Some(s)) => {
+            eprintln!("warning: kept {}: {why}", s.path.display());
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn clean_lines(v: &[String]) -> String {
